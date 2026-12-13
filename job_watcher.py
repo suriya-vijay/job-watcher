@@ -1,0 +1,226 @@
+"""Watch startup job boards and post new matching roles to Discord.
+
+Environment variables:
+  JOB_WEBHOOK_URL        Discord webhook URL. If unset, matches are only printed.
+  POLL_INTERVAL_SECONDS  0 (default) = check once and exit; >0 = keep checking.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+# (provider, company name, board token/slug)
+BOARDS = [
+    ("greenhouse", "Anduril", "andurilindustries"),
+    ("greenhouse", "Redwood Materials", "redwoodmaterials"),
+    ("greenhouse", "Fervo Energy", "fervoenergy"),
+    ("greenhouse", "Antora Energy", "antora"),
+    ("greenhouse", "Sila Nanotechnologies", "silananotechnologies"),
+    ("greenhouse", "Lila Sciences", "lilasciences"),
+    ("greenhouse", "Ursa Major", "ursamajor"),
+    ("ashby", "Base Power", "base-power"),
+    ("ashby", "Orbital Materials", "orbitalindustries"),
+    ("ashby", "Saronic", "saronic"),
+    ("pinpoint", "Impulse Space", "impulsespace"),
+]
+
+# Regex fragments, matched case-insensitively on whole words in the job title.
+INCLUDE = [
+    r"process(es|ing)?", r"materials?", "chemical", "manufacturing", "propulsion",
+    r"test(s|ing)?", "hardware", r"forward[- ]deployed", "machine learning",
+    "data", "autonomy", r"intern(s|ship)?",
+]
+EXCLUDE = [
+    "senior", "sr", "staff", "principal", "director", "manager", "vp",
+    "recruiter", "account executive",
+]
+INCLUDE_RE = re.compile(r"\b(" + "|".join(INCLUDE) + r")\b", re.IGNORECASE)
+EXCLUDE_RE = re.compile(r"\b(" + "|".join(EXCLUDE) + r")\b", re.IGNORECASE)
+
+SEEN_FILE = Path(__file__).with_name("seen_jobs.json")
+TIMEOUT = 30
+EMBEDS_PER_MESSAGE = 10  # Discord's limit
+
+
+def get_json(url):
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = requests.get(url, timeout=TIMEOUT)
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as error:
+            last_error = error
+            time.sleep(2 * (attempt + 1))
+    raise last_error
+
+
+def fetch_greenhouse(token):
+    data = get_json(f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs")
+    return [
+        {
+            "id": job["id"],
+            "title": job["title"],
+            "location": (job.get("location") or {}).get("name"),
+            "url": job["absolute_url"],
+        }
+        for job in data["jobs"]
+    ]
+
+
+def fetch_ashby(slug):
+    data = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+    return [
+        {
+            "id": job["id"],
+            "title": job["title"],
+            "location": job.get("location"),
+            "url": job.get("jobUrl") or job.get("applyUrl"),
+        }
+        for job in data["jobs"]
+        if job.get("isListed", True)
+    ]
+
+
+def fetch_pinpoint(subdomain):
+    data = get_json(f"https://{subdomain}.pinpointhq.com/postings.json")
+    jobs = []
+    for job in data["data"]:
+        location = job.get("location") or {}
+        place = ", ".join(p for p in (location.get("city"), location.get("province")) if p)
+        jobs.append(
+            {
+                "id": job["id"],
+                "title": job["title"],
+                "location": place or location.get("name"),
+                "url": job["url"],
+            }
+        )
+    return jobs
+
+
+FETCHERS = {"greenhouse": fetch_greenhouse, "ashby": fetch_ashby, "pinpoint": fetch_pinpoint}
+
+
+def title_matches(title):
+    return bool(INCLUDE_RE.search(title)) and not EXCLUDE_RE.search(title)
+
+
+def load_seen():
+    try:
+        return set(json.loads(SEEN_FILE.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return set()
+
+
+def save_seen(seen):
+    SEEN_FILE.write_text(json.dumps(sorted(seen), indent=0) + "\n", encoding="utf-8")
+
+
+def send_alerts(webhook_url, jobs):
+    """Post one Discord message (up to 10 jobs). Raises if Discord rejects it."""
+    payload = {
+        "content": f"**{len(jobs)} new matching role{'s' if len(jobs) != 1 else ''}**",
+        "embeds": [
+            {
+                "title": job["title"][:256],
+                "url": job["url"],
+                "color": 0x2ECC71,
+                "fields": [
+                    {"name": "Company", "value": job["company"], "inline": True},
+                    {"name": "Location", "value": job["location"] or "Not listed", "inline": True},
+                    {"name": "Apply", "value": job["url"]},
+                ],
+            }
+            for job in jobs
+        ],
+        "allowed_mentions": {"parse": []},
+    }
+    for _ in range(5):
+        response = requests.post(webhook_url, json=payload, timeout=TIMEOUT)
+        if response.status_code == 429:  # rate limited: wait as told, then retry
+            try:
+                wait = float(response.json().get("retry_after", 2))
+            except ValueError:
+                wait = 2
+            time.sleep(min(wait, 30) + 0.5)
+            continue
+        response.raise_for_status()
+        return
+    raise RuntimeError("Discord kept rate limiting the webhook")
+
+
+def check_once(webhook_url):
+    """Check every board once. Returns True if everything worked."""
+    seen = load_seen()
+    ok = True
+    new_jobs = []
+
+    for provider, company, token in BOARDS:
+        board = f"{provider}:{token}"
+        try:
+            jobs = FETCHERS[provider](token)
+        except Exception as error:  # one broken board must not stop the others
+            print(f"::warning::{company}: could not fetch jobs ({error})")
+            ok = False
+            continue
+
+        matches = [job for job in jobs if job["url"] and title_matches(job["title"])]
+        seeded_marker = f"{board}:seeded"
+        if seeded_marker not in seen:
+            # First time we see this board: remember what is there, alert on nothing.
+            seen.update(f"{board}:{job['id']}" for job in matches)
+            seen.add(seeded_marker)
+            print(f"{company}: {len(jobs)} jobs, seeded {len(matches)} matching (no alerts)")
+            continue
+
+        fresh = [job for job in matches if f"{board}:{job['id']}" not in seen]
+        for job in fresh:
+            job["company"] = company
+            job["key"] = f"{board}:{job['id']}"
+        new_jobs.extend(fresh)
+        print(f"{company}: {len(jobs)} jobs, {len(matches)} matching, {len(fresh)} new")
+
+    for job in new_jobs:
+        print(f"NEW  {job['company']} | {job['title']} | {job['location']} | {job['url']}")
+
+    if new_jobs and not webhook_url:
+        # Leave them unseen so they are alerted once the webhook is configured.
+        print("::warning::JOB_WEBHOOK_URL is not set, so no Discord alerts were sent")
+        ok = False
+    else:
+        for start in range(0, len(new_jobs), EMBEDS_PER_MESSAGE):
+            batch = new_jobs[start : start + EMBEDS_PER_MESSAGE]
+            try:
+                send_alerts(webhook_url, batch)
+            except Exception as error:
+                # Not marked as seen, so the next run retries these.
+                # Only the error type is printed: the message can contain the webhook URL.
+                print(f"::error::Discord alert failed ({type(error).__name__})")
+                ok = False
+                break
+            seen.update(job["key"] for job in batch)
+            time.sleep(1)
+
+    save_seen(seen)
+    return ok
+
+
+def main():
+    webhook_url = os.environ.get("JOB_WEBHOOK_URL", "").strip()
+    interval = int(os.environ.get("POLL_INTERVAL_SECONDS", "0") or 0)
+
+    if interval <= 0:
+        return 0 if check_once(webhook_url) else 1
+    while True:
+        check_once(webhook_url)
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
