@@ -1,6 +1,6 @@
 # Job watcher
 
-Checks startup job boards every 15 minutes on GitHub Actions and posts new matching roles to a Discord channel.
+Checks company job boards every 5 minutes on GitHub Actions and posts new matching roles to a Discord channel.
 
 ## Setup
 
@@ -18,6 +18,7 @@ From then on the workflow runs by itself and alerts only on roles it has not see
 Edit the lists at the top of `job_watcher.py`:
 
 - `BOARDS`: the companies. A newly added company is seeded silently on its first run.
+  A company must use a system the script can read: Greenhouse, Ashby, Pinpoint or Workday. Apple, Google, BCG and Applied Materials have their own readers.
 - `INCLUDE` and `EXCLUDE`: the title keywords.
 
 ## Running it locally
@@ -31,5 +32,8 @@ Without `JOB_WEBHOOK_URL` set, it prints new matches instead of sending them. Se
 
 ## Notes
 
+- For the very large boards (NVIDIA, Samsung, Applied Materials, Apple, Google, BCG) only the newest postings are read on each run.
+- Apple, Google and BCG are read from their web pages, not from a published feed. If one of them changes its page, that company stops working and the run log shows a warning for it.
+- Tesla, Bain, McKinsey and TSMC are not monitored: their sites block automated requests or have no usable feed.
 - GitHub can delay scheduled runs by several minutes when it is busy.
-- If a board cannot be fetched or an alert fails to send, the run is marked failed and the missed roles are retried on the next run.
+- If a board cannot be fetched, the run log shows a warning and the other boards continue. If an alert fails to send, the run is marked failed and the missed roles are retried on the next run.

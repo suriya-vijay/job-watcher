@@ -5,6 +5,7 @@ Environment variables:
   POLL_INTERVAL_SECONDS  0 (default) = check once and exit; >0 = keep checking.
 """
 
+import html
 import json
 import os
 import re
@@ -27,6 +28,17 @@ BOARDS = [
     ("ashby", "Orbital Materials", "orbitalindustries"),
     ("ashby", "Saronic", "saronic"),
     ("pinpoint", "Impulse Space", "impulsespace"),
+    ("greenhouse", "SpaceX", "spacex"),
+    ("ashby", "Periodic Labs", "periodic-labs"),
+    # The companies below have very large boards, so only their newest postings are read.
+    ("workday", "NVIDIA", "nvidia.wd5.myworkdayjobs.com/nvidia/NVIDIAExternalCareerSite"),
+    ("workday", "Samsung", "sec.wd3.myworkdayjobs.com/sec/Samsung_Careers"),
+    ("eightfold", "Applied Materials", "careers.appliedmaterials.com/appliedmaterials.com"),
+    ("apple", "Apple", "apple"),
+    ("google", "Google", "google"),
+    ("bcg", "BCG", "bcg"),
+    # Not possible: Tesla, Bain and McKinsey block automated requests,
+    # and TSMC has no feed that lists its newest jobs.
 ]
 
 # Regex fragments, matched case-insensitively on whole words in the job title.
@@ -45,19 +57,49 @@ EXCLUDE_RE = re.compile(r"\b(" + "|".join(EXCLUDE) + r")\b", re.IGNORECASE)
 SEEN_FILE = Path(__file__).with_name("seen_jobs.json")
 TIMEOUT = 30
 EMBEDS_PER_MESSAGE = 10  # Discord's limit
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 
-def get_json(url):
+def request(url, body=None):
+    """GET the url (or POST the JSON body), with three attempts."""
     last_error = None
     for attempt in range(3):
         try:
-            response = requests.get(url, timeout=TIMEOUT)
+            if body is None:
+                response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            else:
+                response = requests.post(url, json=body, headers=HEADERS, timeout=TIMEOUT)
             response.raise_for_status()
-            return response.json()
-        except (requests.RequestException, ValueError) as error:
+            return response
+        except requests.RequestException as error:
             last_error = error
             time.sleep(2 * (attempt + 1))
     raise last_error
+
+
+def get_json(url, body=None):
+    return request(url, body).json()
+
+
+def embedded_json(page, marker):
+    """Decode the JSON value that follows `marker` inside an HTML page."""
+    start = page.index(marker) + len(marker)
+    return json.JSONDecoder().raw_decode(page[start:].lstrip())[0]
+
+
+def newest_only(jobs):
+    """For sources read newest-first, a few pages deep.
+
+    Only the newer half can alert. The older half is just remembered, so a job
+    that moves up the list when another one is removed is not reported as new.
+    """
+    for job in jobs[len(jobs) // 2 :]:
+        job["quiet"] = True
+    return jobs
 
 
 def fetch_greenhouse(token):
@@ -104,7 +146,127 @@ def fetch_pinpoint(subdomain):
     return jobs
 
 
-FETCHERS = {"greenhouse": fetch_greenhouse, "ashby": fetch_ashby, "pinpoint": fetch_pinpoint}
+def fetch_workday(board):
+    host, tenant, site = board.split("/")
+    jobs = []
+    for page in range(10):  # 20 per page is Workday's maximum
+        data = get_json(
+            f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
+            {"appliedFacets": {}, "limit": 20, "offset": page * 20, "searchText": ""},
+        )
+        for job in data["jobPostings"]:
+            path = job.get("externalPath")
+            if not path or not job.get("title"):
+                continue
+            jobs.append(
+                {
+                    "id": (job.get("bulletFields") or [path])[0],
+                    "title": job["title"],
+                    "location": job.get("locationsText"),
+                    "url": f"https://{host}/en-US/{site}{path}",
+                }
+            )
+        if len(data["jobPostings"]) < 20:
+            break
+    return newest_only(jobs)
+
+
+def fetch_eightfold(board):
+    host, domain = board.split("/")
+    jobs = []
+    for page in range(6):
+        data = get_json(
+            f"https://{host}/api/pcsx/search?domain={domain}&query=&location="
+            f"&start={page * 10}&sort_by=timestamp"
+        )
+        positions = data["data"]["positions"]
+        for job in positions:
+            jobs.append(
+                {
+                    "id": job["id"],
+                    "title": job["name"],
+                    "location": "; ".join(job.get("locations") or []),
+                    "url": f"https://{host}{job['positionUrl']}",
+                }
+            )
+        if len(positions) < 10:
+            break
+    return newest_only(jobs)
+
+
+def fetch_apple(_):
+    jobs = []
+    for page in range(1, 7):
+        text = request(f"https://jobs.apple.com/en-us/search?sort=newest&page={page}").text
+        raw = embedded_json(text, "window.__staticRouterHydrationData = JSON.parse(")
+        results = json.loads(raw)["loaderData"]["search"]["searchResults"]
+        for job in results:
+            jobs.append(
+                {
+                    "id": job["positionId"],
+                    "title": job["postingTitle"],
+                    "location": "; ".join(place["name"] for place in job.get("locations") or []),
+                    "url": f"https://jobs.apple.com/en-us/details/{job['positionId']}",
+                }
+            )
+        if len(results) < 20:
+            break
+    return newest_only(jobs)
+
+
+def fetch_google(_):
+    base = "https://www.google.com/about/careers/applications/jobs/results/"
+    jobs = []
+    for page in range(1, 5):
+        text = request(f"{base}?sort_by=date&page={page}").text
+        start = text.index("AF_initDataCallback({key: 'ds:1'")
+        results = embedded_json(text[start:], "data:")[0] or []
+        for job in results:
+            jobs.append(
+                {
+                    "id": job[0],
+                    "title": job[1],
+                    "location": "; ".join(place[0] for place in job[9] or []),
+                    "url": f"{base}{job[0]}",
+                }
+            )
+        if len(results) < 20:
+            break
+    return newest_only(jobs)
+
+
+def fetch_bcg(_):
+    jobs = []
+    for page in range(6):
+        text = request(
+            f"https://careers.bcg.com/global/en/search-results?sortBy=Most%20recent&from={page * 10}"
+        ).text
+        results = embedded_json(text, "phApp.ddo =")["eagerLoadRefineSearch"]["data"]["jobs"]
+        for job in results:
+            jobs.append(
+                {
+                    "id": job["jobId"],
+                    "title": job["title"],
+                    "location": job.get("location"),
+                    "url": html.unescape(job.get("applyUrl") or "")
+                    or f"https://careers.bcg.com/global/en/job/{job['jobId']}",
+                }
+            )
+        if len(results) < 10:
+            break
+    return newest_only(jobs)
+
+
+FETCHERS = {
+    "greenhouse": fetch_greenhouse,
+    "ashby": fetch_ashby,
+    "pinpoint": fetch_pinpoint,
+    "workday": fetch_workday,
+    "eightfold": fetch_eightfold,
+    "apple": fetch_apple,
+    "google": fetch_google,
+    "bcg": fetch_bcg,
+}
 
 
 def title_matches(title):
@@ -156,9 +318,10 @@ def send_alerts(webhook_url, jobs):
 
 
 def check_once(webhook_url):
-    """Check every board once. Returns True if everything worked."""
+    """Check every board once. Returns False if alerts could not be delivered."""
     seen = load_seen()
     ok = True
+    failed_boards = 0
     new_jobs = []
 
     for provider, company, token in BOARDS:
@@ -166,8 +329,8 @@ def check_once(webhook_url):
         try:
             jobs = FETCHERS[provider](token)
         except Exception as error:  # one broken board must not stop the others
-            print(f"::warning::{company}: could not fetch jobs ({error})")
-            ok = False
+            print(f"::warning::{company}: could not fetch jobs ({type(error).__name__}: {error})")
+            failed_boards += 1
             continue
 
         matches = [job for job in jobs if job["url"] and title_matches(job["title"])]
@@ -179,7 +342,9 @@ def check_once(webhook_url):
             print(f"{company}: {len(jobs)} jobs, seeded {len(matches)} matching (no alerts)")
             continue
 
-        fresh = [job for job in matches if f"{board}:{job['id']}" not in seen]
+        unseen = [job for job in matches if f"{board}:{job['id']}" not in seen]
+        fresh = [job for job in unseen if not job.get("quiet")]
+        seen.update(f"{board}:{job['id']}" for job in unseen if job.get("quiet"))
         for job in fresh:
             job["company"] = company
             job["key"] = f"{board}:{job['id']}"
@@ -208,6 +373,8 @@ def check_once(webhook_url):
             time.sleep(1)
 
     save_seen(seen)
+    if failed_boards == len(BOARDS):
+        ok = False
     return ok
 
 
