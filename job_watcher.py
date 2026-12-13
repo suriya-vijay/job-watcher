@@ -77,7 +77,8 @@ def request(url, body=None):
             return response
         except requests.RequestException as error:
             last_error = error
-            time.sleep(2 * (attempt + 1))
+            too_many = getattr(error.response, "status_code", None) == 429
+            time.sleep((10 if too_many else 2) * (attempt + 1))
     raise last_error
 
 
@@ -150,10 +151,16 @@ def fetch_workday(board):
     host, tenant, site = board.split("/")
     jobs = []
     for page in range(10):  # 20 per page is Workday's maximum
-        data = get_json(
-            f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
-            {"appliedFacets": {}, "limit": 20, "offset": page * 20, "searchText": ""},
-        )
+        try:
+            data = get_json(
+                f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
+                {"appliedFacets": {}, "limit": 20, "offset": page * 20, "searchText": ""},
+            )
+        except requests.RequestException:
+            if not jobs:
+                raise
+            break  # rate limited part-way: the newest pages are enough
+        time.sleep(1)
         for job in data["jobPostings"]:
             path = job.get("externalPath")
             if not path or not job.get("title"):
