@@ -46,6 +46,7 @@ INCLUDE = [
     r"process(es|ing)?", r"materials?", "chemical", "manufacturing", "propulsion",
     r"test(s|ing)?", "hardware", r"forward[- ]deployed", "machine learning",
     "data", "autonomy", r"intern(s|ship)?",
+    "terafab",  # Tesla/SpaceX/xAI chip fab; it has no board of its own, roles show up on SpaceX's
 ]
 EXCLUDE = [
     "senior", "sr", "staff", "principal", "director", "manager", "vp",
