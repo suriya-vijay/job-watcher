@@ -337,10 +337,10 @@ def save_seen(seen):
     SEEN_FILE.write_text(json.dumps(sorted(seen), indent=0) + "\n", encoding="utf-8")
 
 
-def send_alerts(webhook_url, jobs):
+def send_alerts(webhook_url, jobs, heading):
     """Post one Discord message (up to 10 jobs). Raises if Discord rejects it."""
     payload = {
-        "content": f"**{len(jobs)} new matching role{'s' if len(jobs) != 1 else ''}**",
+        "content": f"**{heading}**",
         "embeds": [
             {
                 "title": job["title"][:256],
@@ -412,10 +412,15 @@ def check_once(webhook_url):
         print("::warning::JOB_WEBHOOK_URL is not set, so no Discord alerts were sent")
         ok = False
     else:
-        for start in range(0, len(new_jobs), EMBEDS_PER_MESSAGE):
+        total = len(new_jobs)
+        messages = -(-total // EMBEDS_PER_MESSAGE)
+        for start in range(0, total, EMBEDS_PER_MESSAGE):
             batch = new_jobs[start : start + EMBEDS_PER_MESSAGE]
+            heading = f"{total} new matching role{'s' if total != 1 else ''}"
+            if messages > 1:
+                heading += f" (message {start // EMBEDS_PER_MESSAGE + 1} of {messages})"
             try:
-                send_alerts(webhook_url, batch)
+                send_alerts(webhook_url, batch, heading)
             except Exception as error:
                 # Not marked as seen, so the next run retries these.
                 # Only the error type is printed: the message can contain the webhook URL.
