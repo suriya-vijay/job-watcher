@@ -278,7 +278,12 @@ def fetch_bcg(_):
         text = request(
             f"https://careers.bcg.com/global/en/search-results?sortBy=Most%20recent&from={page * 10}"
         ).text
-        results = embedded_json(text, "phApp.ddo =")["eagerLoadRefineSearch"]["data"]["jobs"]
+        data = (embedded_json(text, "phApp.ddo =").get("eagerLoadRefineSearch") or {}).get("data")
+        if not data or data.get("jobs") is None:
+            if not jobs:
+                raise ValueError("BCG page had no job list")
+            break  # a later page came back empty: the newest pages are enough
+        results = data["jobs"]
         for job in results:
             jobs.append(
                 {
