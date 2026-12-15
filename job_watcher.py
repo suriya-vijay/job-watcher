@@ -41,19 +41,38 @@ BOARDS = [
     # and TSMC has no feed that lists its newest jobs.
 ]
 
-# Regex fragments, matched case-insensitively on whole words in the job title.
+# Only student roles alert. Regex fragments, matched case-insensitively on whole words in the title.
 INCLUDE = [
-    r"process(es|ing)?", r"materials?", "chemical", "manufacturing", "propulsion",
-    r"test(s|ing)?", "hardware", r"forward[- ]deployed", "machine learning",
-    "data", "autonomy", r"intern(s|ship)?",
-    "terafab",  # Tesla/SpaceX/xAI chip fab; it has no board of its own, roles show up on SpaceX's
+    r"intern(s|ship|ships)?", r"co-?ops?", "student",
+    r"summer (associate|analyst|consultant)",
 ]
+# Roles that cannot be taken: wrong degree level, or a term that is already filled
+# (summer 2027 is taken; open terms are fall 2027, spring 2028 and summer 2028).
 EXCLUDE = [
-    "senior", "sr", "staff", "principal", "director", "manager", "vp",
-    "recruiter", "account executive",
+    r"ph\.?d", "doctoral", "postdoc(toral)?", "mba", "recruiter",
+    "2026", r"(spring|summer|winter)\W*2027", r"2027\W*(spring|summer|winter)",
 ]
 INCLUDE_RE = re.compile(r"\b(" + "|".join(INCLUDE) + r")\b", re.IGNORECASE)
 EXCLUDE_RE = re.compile(r"\b(" + "|".join(EXCLUDE) + r")\b", re.IGNORECASE)
+
+US_ONLY = True  # set to False to get roles in every country
+US_COUNTRY_NAMES = {"us", "usa", "united states", "united states of america"}
+US_STATES = (
+    "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ "
+    "NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC"
+).split()
+US_STATE_NAMES = (
+    "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia|"
+    "Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|"
+    "Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|"
+    "New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|"
+    "Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|"
+    "West Virginia|Wisconsin|Wyoming"
+)
+US_TEXT_RE = re.compile(
+    r"\b(USA|US|U\.S\.A?\.?|United States|" + US_STATE_NAMES + r")\b"
+    r"|,\s*(" + "|".join(US_STATES) + r")\b"
+)
 
 SEEN_FILE = Path(__file__).with_name("seen_jobs.json")
 TIMEOUT = 30
@@ -124,6 +143,10 @@ def fetch_ashby(slug):
             "id": job["id"],
             "title": job["title"],
             "location": job.get("location"),
+            "countries": [
+                ((place.get("address") or {}).get("postalAddress") or {}).get("addressCountry")
+                for place in [job] + (job.get("secondaryLocations") or [])
+            ],
             "url": job.get("jobUrl") or job.get("applyUrl"),
         }
         for job in data["jobs"]
@@ -166,11 +189,15 @@ def fetch_workday(board):
             path = job.get("externalPath")
             if not path or not job.get("title"):
                 continue
+            place = job.get("locationsText") or ""
+            if re.fullmatch(r"\d+ Locations", place):
+                # Workday hides the places; the link names the first one, e.g. /job/US-CA-Santa-Clara/
+                place = path.split("/")[2].replace("-", ", ") + " + more"
             jobs.append(
                 {
                     "id": (job.get("bulletFields") or [path])[0],
                     "title": job["title"],
-                    "location": job.get("locationsText"),
+                    "location": place,
                     "url": f"https://{host}/en-US/{site}{path}",
                 }
             )
@@ -214,6 +241,7 @@ def fetch_apple(_):
                     "id": job["positionId"],
                     "title": job["postingTitle"],
                     "location": "; ".join(place["name"] for place in job.get("locations") or []),
+                    "countries": [place.get("countryName") for place in job.get("locations") or []],
                     "url": f"https://jobs.apple.com/en-us/details/{job['positionId']}",
                 }
             )
@@ -235,6 +263,7 @@ def fetch_google(_):
                     "id": job[0],
                     "title": job[1],
                     "location": "; ".join(place[0] for place in job[9] or []),
+                    "countries": [place[5] for place in job[9] or [] if len(place) > 5],
                     "url": f"{base}{job[0]}",
                 }
             )
@@ -256,6 +285,7 @@ def fetch_bcg(_):
                     "id": job["jobId"],
                     "title": job["title"],
                     "location": job.get("location"),
+                    "countries": [job.get("country")],
                     "url": html.unescape(job.get("applyUrl") or "")
                     or f"https://careers.bcg.com/global/en/job/{job['jobId']}",
                 }
@@ -279,6 +309,21 @@ FETCHERS = {
 
 def title_matches(title):
     return bool(INCLUDE_RE.search(title)) and not EXCLUDE_RE.search(title)
+
+
+def in_us(job):
+    """True if the job is in the US, or if its location does not say."""
+    countries = [c for c in job.get("countries") or [] if c]
+    if countries:
+        return any(c.strip().lower() in US_COUNTRY_NAMES for c in countries)
+    location = job.get("location") or ""
+    if US_TEXT_RE.search(location):
+        return True
+    return "," not in location  # "City, Country" is foreign; a bare "Remote" or city is kept
+
+
+def wanted(job):
+    return bool(job["url"]) and title_matches(job["title"]) and (not US_ONLY or in_us(job))
 
 
 def load_seen():
@@ -341,7 +386,7 @@ def check_once(webhook_url):
             failed_boards += 1
             continue
 
-        matches = [job for job in jobs if job["url"] and title_matches(job["title"])]
+        matches = [job for job in jobs if wanted(job)]
         seeded_marker = f"{board}:seeded"
         if seeded_marker not in seen:
             # First time we see this board: remember what is there, alert on nothing.

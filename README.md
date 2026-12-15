@@ -19,7 +19,8 @@ Edit the lists at the top of `job_watcher.py`:
 
 - `BOARDS`: the companies. A newly added company is seeded silently on its first run.
   A company must use a system the script can read: Greenhouse, Ashby, Pinpoint or Workday. Apple, Google, BCG and Applied Materials have their own readers.
-- `INCLUDE` and `EXCLUDE`: the title keywords.
+- `INCLUDE` and `EXCLUDE`: the title keywords. They are set to internships and co-ops only, and they skip terms that are already filled.
+- `US_ONLY`: set to `False` to get roles in every country.
 
 ## Running it locally
 
