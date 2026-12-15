@@ -47,7 +47,7 @@ INCLUDE = [
     r"summer (associate|analyst|consultant)",
 ]
 # Roles that cannot be taken: wrong degree level, or a term that is already filled
-# (summer 2027 is taken; open terms are fall 2027, spring 2028 and summer 2028).
+# (summer 2027 is taken; open terms are fall 2027, spring 2028, summer 2028 and fall 2028).
 EXCLUDE = [
     r"ph\.?d", "doctoral", "postdoc(toral)?", "mba", "recruiter",
     "2026", r"(spring|summer|winter)\W*2027", r"2027\W*(spring|summer|winter)",
